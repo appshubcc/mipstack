@@ -6017,3 +6017,75 @@ func TestTCPForwarderRevalidatesSYNAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPForwarderStatelessHandler(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		local, remote netip.Addr
+		target        netip.Addr
+	}{
+		{"IPv4", netip.MustParseAddr("192.0.2.156"), netip.MustParseAddr("192.0.2.157"), netip.MustParseAddr("198.51.100.156")},
+		{"IPv6", netip.MustParseAddr("2001:db8::156"), netip.MustParseAddr("2001:db8::157"), netip.MustParseAddr("2001:db8:1::156")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stack := newForwarderTestStack(t, test.local, true)
+			if _, err := NewUDPForwarder(stack, UDPForwarderOptions{}, nil); !errors.Is(err, syscall.EINVAL) {
+				t.Fatalf("NewUDPForwarder without handlers = %v", err)
+			}
+			type delivery struct {
+				flow    ForwarderFlow
+				payload string
+			}
+			deliveries := make(chan delivery, 2)
+			forwarder, err := NewUDPForwarder(stack, UDPForwarderOptions{StatelessHandler: func(flow ForwarderFlow, payload []byte) {
+				deliveries <- delivery{flow: flow, payload: string(payload)}
+			}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer forwarder.Close()
+			const remotePort, targetPort = 55156, 443
+			for _, payload := range []string{"first", "second"} {
+				if err = writeTestPacket(stack, buildTestUDP(test.remote, test.target, remotePort, targetPort, []byte(payload))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			flow := ForwarderFlow{Source: netip.AddrPortFrom(test.remote, remotePort), Destination: netip.AddrPortFrom(test.target, targetPort)}
+			for _, payload := range []string{"first", "second"} {
+				got := <-deliveries
+				if got.flow != flow || got.payload != payload {
+					t.Fatalf("stateless delivery = %+v, want %+v %q", got, flow, payload)
+				}
+			}
+			if info := forwarder.Info(); info.Pending != 0 || info.Requests != 2 || info.Dropped != 0 {
+				t.Fatalf("stateless forwarder info = %+v", info)
+			}
+			invalid := netip.MustParseAddrPort("[2001:db8::1]:1")
+			if test.local.Is6() {
+				invalid = netip.MustParseAddrPort("192.0.2.1:1")
+			}
+			if _, err = forwarder.ReplyFrom(flow, []byte("invalid"), invalid); !errors.Is(err, syscall.EINVAL) {
+				t.Fatalf("stateless ReplyFrom wrong family = %v", err)
+			}
+			if n, replyErr := forwarder.ReplyFrom(flow, []byte("answer"), flow.Destination); n != 6 || replyErr != nil {
+				t.Fatalf("stateless ReplyFrom = %d, %v", n, replyErr)
+			}
+			response := readForwarderTestPacket(t, stack)
+			parsed, ok := parseIPPacket(response, false)
+			if !ok || parsed.source != test.target || parsed.target != test.remote || parsed.protocol != ProtocolUDP ||
+				binary.BigEndian.Uint16(parsed.payload[:2]) != targetPort || binary.BigEndian.Uint16(parsed.payload[2:4]) != remotePort ||
+				string(parsed.payload[udpHeaderSize:]) != "answer" || transportChecksum(parsed.source, parsed.target, ProtocolUDP, parsed.payload) != 0 {
+				t.Fatalf("stateless ReplyFrom output = %x", response)
+			}
+			if info := forwarder.Info(); info.Replies != 1 || info.ReplyErrors != 1 {
+				t.Fatalf("stateless reply diagnostics = %+v", info)
+			}
+			if err = forwarder.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = forwarder.ReplyFrom(flow, []byte("closed"), flow.Destination); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("stateless ReplyFrom after Close = %v", err)
+			}
+		})
+	}
+}

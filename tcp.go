@@ -971,11 +971,16 @@ func (q *tcpSegmentQueue) enqueueCopy(segment tcpSegment, payload []byte) bool {
 		if cap(q.spare) >= len(payload) {
 			owned = q.spare[:len(payload)]
 			q.spare = nil
+		} else if 2*len(payload) >= tcpReusableReceivePayloadLimit {
+			owned = getPooledBuffer(len(payload))
 		} else {
 			owned = make([]byte, len(payload))
 		}
 		copy(owned, payload)
-		segment.payload = owned[:len(owned):len(owned)]
+		if !isPooledCap(cap(owned)) || 2*len(owned) < cap(owned) {
+			owned = owned[:len(owned):len(owned)]
+		}
+		segment.payload = owned
 	}
 	q.enqueueLocked(segment, retained)
 	q.mu.Unlock()
@@ -1024,15 +1029,21 @@ func (q *tcpSegmentQueue) enqueueLocked(segment tcpSegment, retained int64) {
 // recyclePayload retains at most one modest backing after the application has
 // synchronously consumed it. A larger available buffer replaces a smaller one
 // so ordinary full-sized segments do not repeatedly allocate after short ACKs.
+// Displaced and jumbo backings return to the size-classed pool.
 func (q *tcpSegmentQueue) recyclePayload(payload []byte) {
-	if cap(payload) == 0 || cap(payload) > tcpReusableReceivePayloadLimit {
+	if cap(payload) == 0 {
+		return
+	}
+	if cap(payload) > tcpReusableReceivePayloadLimit {
+		putPooledBuffer(payload)
 		return
 	}
 	q.mu.Lock()
 	if !q.closed && cap(payload) > cap(q.spare) {
-		q.spare = payload[:0]
+		payload, q.spare = q.spare, payload[:0]
 	}
 	q.mu.Unlock()
+	putPooledBuffer(payload)
 }
 
 // prepend returns an actor-owned segment to the front when handshake state
@@ -3859,9 +3870,10 @@ type tcpReceivedPiece struct {
 // chunks avoids repeatedly copying the entire unread stream as a contiguous
 // buffer grows.
 type tcpReadBuffer struct {
-	chunks [][]byte
-	head   int
-	size   int
+	chunks     [][]byte
+	head       int32
+	headOffset int32
+	size       int
 }
 
 // append transfers one immutable payload into the deque.
@@ -3892,18 +3904,19 @@ func (b *tcpReadBuffer) read(destination []byte, maximum int, recycle func([]byt
 	}
 	written := 0
 	for written < maximum {
-		chunk := b.chunks[b.head]
+		chunk := b.chunks[b.head][b.headOffset:]
 		n := copy(destination[written:maximum], chunk)
 		written += n
 		b.size -= n
 		if n == len(chunk) {
 			if recycle != nil {
-				recycle(chunk)
+				recycle(b.chunks[b.head])
 			}
 			b.chunks[b.head] = nil
 			b.head++
+			b.headOffset = 0
 		} else {
-			b.chunks[b.head] = chunk[n:]
+			b.headOffset += int32(n)
 		}
 	}
 	if b.size == 0 {
@@ -3915,20 +3928,18 @@ func (b *tcpReadBuffer) read(destination []byte, maximum int, recycle func([]byt
 // take removes one stable chunk prefix without copying. Each receive payload
 // has independent backing, so later appends cannot modify the returned bytes.
 func (b *tcpReadBuffer) take(maximum int) ([]byte, bool) {
-	chunk := b.chunks[b.head]
-	complete := len(chunk) <= maximum
+	chunk := b.chunks[b.head][b.headOffset:]
+	complete := b.headOffset == 0 && len(chunk) <= maximum
 	if len(chunk) > maximum {
 		chunk = chunk[:maximum:maximum]
+		b.headOffset += int32(maximum)
 	} else {
 		chunk = chunk[:len(chunk):len(chunk)]
-	}
-	b.size -= len(chunk)
-	if len(chunk) == len(b.chunks[b.head]) {
 		b.chunks[b.head] = nil
 		b.head++
-	} else {
-		b.chunks[b.head] = b.chunks[b.head][len(chunk):]
+		b.headOffset = 0
 	}
+	b.size -= len(chunk)
 	if b.size == 0 {
 		b.reset()
 	}
@@ -3946,6 +3957,7 @@ func (b *tcpReadBuffer) reset() {
 		b.chunks = b.chunks[:0]
 	}
 	b.head = 0
+	b.headOffset = 0
 	b.size = 0
 }
 
@@ -4042,8 +4054,9 @@ func (b *tcpSendBuffer) append(payload []byte) {
 				b.spare = nil
 			}
 			if cap(storage) == 0 {
-				storage = make([]byte, capacity)
-				if capacity > tcpSendChunkInitial && capacity <= tcpReusableSendChunkLimit && b.reusableState == tcpSendReusableReleased {
+				storage = getPooledBuffer(capacity)
+				storage = storage[:cap(storage)]
+				if cap(storage) > tcpSendChunkInitial && cap(storage) <= tcpReusableSendChunkLimit && b.reusableState == tcpSendReusableReleased {
 					b.reusableState = tcpSendReusableConfirmed
 				}
 			} else {
@@ -4132,10 +4145,11 @@ func (b *tcpSendBuffer) acknowledge(size int) {
 			break
 		}
 		remaining -= available
-		capacity := cap(chunk.storage)
+		storage := chunk.storage
+		capacity := cap(storage)
 		if capacity <= tcpSendChunkInitial || capacity <= tcpReusableSendChunkLimit && b.reusableState == tcpSendReusableConfirmed {
 			if capacity > cap(b.spare) {
-				b.spare = chunk.storage[:0]
+				storage, b.spare = b.spare, storage[:0]
 			}
 		} else if capacity <= tcpReusableSendChunkLimit && b.reusableState == tcpSendReusableUnseen {
 			// A single moderate write must not permanently raise idle memory.
@@ -4143,6 +4157,7 @@ func (b *tcpSendBuffer) acknowledge(size int) {
 			// second moderate chunk confirms that reuse is worthwhile.
 			b.reusableState = tcpSendReusableReleased
 		}
+		putPooledBuffer(storage)
 		b.chunks[0] = tcpSendChunk{}
 		b.chunks = b.chunks[1:]
 	}
@@ -4152,8 +4167,19 @@ func (b *tcpSendBuffer) acknowledge(size int) {
 	}
 }
 
-// clear releases application data and any retained empty storage.
+// clear releases application data and any retained empty storage. The actor
+// may still be copying from a snapshot view, so storage is left to the GC.
 func (b *tcpSendBuffer) clear() { *b = tcpSendBuffer{} }
+
+// release is clear for the connection actor, which no longer holds views, and
+// recycles all storage to the size-classed pool.
+func (b *tcpSendBuffer) release() {
+	for index := range b.chunks {
+		putPooledBuffer(b.chunks[index].storage)
+	}
+	putPooledBuffer(b.spare)
+	*b = tcpSendBuffer{}
+}
 
 // tcpPendingEvents groups queues that most TCP connections never need.
 type tcpPendingEvents struct {
@@ -6888,12 +6914,19 @@ func (c *TCPConn) appendReadBuffer(payload []byte, owner []byte, outOfOrderBytes
 // retainTCPPayload adopts a complete, capacity-bounded packet payload and
 // copies a subslice. A suffix-only slice can have cap==len while still pinning
 // the discarded prefix, so both its start and length must match the owner.
+// A pooled owner that is at least half full is adopted with its capacity so
+// the reader can recycle it.
 func retainTCPPayload(payload, owner []byte) []byte {
 	if len(payload) == 0 {
 		return nil
 	}
-	if len(payload) == len(owner) && cap(owner) == len(owner) && &payload[0] == &owner[0] {
-		return payload[:len(payload):len(payload)]
+	if len(payload) == len(owner) && &payload[0] == &owner[0] {
+		if cap(owner) == len(owner) {
+			return payload[:len(payload):len(payload)]
+		}
+		if isPooledCap(cap(owner)) && 2*len(owner) >= cap(owner) {
+			return owner
+		}
 	}
 	retained := append([]byte(nil), payload...)
 	return retained[:len(retained):len(retained)]
@@ -6980,7 +7013,7 @@ func (c *TCPConn) finish(err error) {
 	} else if c.readErr == nil {
 		c.readErr = err
 	}
-	c.sendBuffer.clear()
+	c.sendBuffer.release()
 
 	c.pending = nil
 	c.notifyReadLocked()
