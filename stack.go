@@ -1187,14 +1187,15 @@ type outputPacketNode struct {
 // outputFlow is one bounded scheduler flow. Ready and detached lists share the
 // intrusive links because a flow belongs to exactly one list at a time.
 type outputFlow struct {
-	key        outputFlowKey
-	head       int
-	tail       int
-	credit     int
-	state      uint8
-	previous   *outputFlow
-	next       *outputFlow
-	detachedAt time.Time
+	key          outputFlowKey
+	head         int
+	tail         int
+	credit       int
+	backlogBytes int
+	state        uint8
+	previous     *outputFlow
+	next         *outputFlow
+	detachedAt   time.Time
 }
 
 // outputFlowKey uses a TCP connection's stack-local identity when available
@@ -1381,6 +1382,7 @@ func (s *fairPacketScheduler) enqueue(entry packetQueueEntry, key outputFlowKey)
 		s.nodes[flow.tail].next = int(entry.slot)
 	}
 	flow.tail = int(entry.slot)
+	flow.backlogBytes += len(entry.packet)
 	s.queued++
 	if s.queued == 1 {
 		s.signal()
@@ -1441,6 +1443,7 @@ func (s *fairPacketScheduler) removeHead(flow *outputFlow) packetQueueEntry {
 	}
 	entry := node.entry
 	node.entry, node.next = packetQueueEntry{}, -1
+	flow.backlogBytes -= len(entry.packet)
 	s.queued--
 	return entry
 }
@@ -1452,20 +1455,16 @@ func (s *fairPacketScheduler) dropFromFattestFlow() (packetQueueEntry, bool) {
 	s.mu.Lock()
 	var fattest *outputFlow
 	largestBacklog := 0
-	// Queue capacity bounds the complete walk to 256 packet nodes. Deriving
-	// byte totals only on overload keeps ordinary service free of this accounting.
+	// Each flow maintains its queued byte total, so overload admission visits
+	// flow records only instead of walking every queued packet node.
 	for index := range s.store {
 		flow := &s.store[index]
 		if flow.state == outputFlowUnused || flow.head < 0 {
 			continue
 		}
-		backlog := 0
-		for slot := flow.head; slot >= 0; slot = s.nodes[slot].next {
-			backlog += len(s.nodes[slot].entry.packet)
-		}
-		if fattest == nil || backlog > largestBacklog {
+		if fattest == nil || flow.backlogBytes > largestBacklog {
 			fattest = flow
-			largestBacklog = backlog
+			largestBacklog = flow.backlogBytes
 		}
 	}
 	if fattest == nil {
@@ -1866,15 +1865,18 @@ func (c *largePacketBufferCache) acquire(size int) ([]byte, bool) {
 }
 
 // release retains one eligible buffer unless this generation has been
-// replaced. The post-send retirement check closes the race with an MTU update
-// or Stack.Close without serializing packet output with configuration changes.
+// replaced, and returns other storage to the size-classed pool. The post-send
+// retirement check closes the race with an MTU update or Stack.Close without
+// serializing packet output with configuration changes.
 func (c *largePacketBufferCache) release(buffer []byte) {
 	if c == nil || c.retired.Load() || cap(buffer) <= packetReusableBufferLimit || cap(buffer) > c.maximum {
+		putPooledBuffer(buffer)
 		return
 	}
 	select {
 	case c.buffers <- buffer[:0]:
 	default:
+		putPooledBuffer(buffer)
 		return
 	}
 	if c.retired.Load() {
@@ -2362,7 +2364,10 @@ func (s *Stack) acquireLargeOutputBuffer(size int) ([]byte, bool) {
 	if buffer, ok := cache.acquire(size); ok {
 		return buffer, true
 	}
-	return make([]byte, size), cache != nil && size <= cache.maximum
+	if cache != nil && size <= cache.maximum {
+		return getPooledBufferCapped(size, cache.maximum), true
+	}
+	return make([]byte, size), false
 }
 
 // releaseOutputBuffer returns queue-owned storage to the cache selected by its
@@ -2375,9 +2380,7 @@ func (s *Stack) releaseOutputBuffer(queue *packetQueue, packet []byte, reusable 
 		queue.releaseBuffer(packet, true)
 		return
 	}
-	if cache := s.largeBuffers.Load(); cache != nil {
-		cache.release(packet)
-	}
+	s.largeBuffers.Load().release(packet)
 }
 
 // depart marks a dequeued generation as no longer owned by the host queue and
@@ -3202,9 +3205,7 @@ func (s *Stack) runLoopback() {
 		select {
 		case <-s.closeCh:
 			if entry.reusable && cap(entry.packet) > packetReusableBufferLimit {
-				if cache := s.largeBuffers.Load(); cache != nil {
-					cache.release(entry.packet)
-				}
+				s.largeBuffers.Load().release(entry.packet)
 				entry.reusable = false
 			}
 			s.loopback.release(entry)
@@ -3217,9 +3218,7 @@ func (s *Stack) runLoopback() {
 		}
 		_ = s.handleInboundPacket(entry.packet, time.Now(), true, rxOffload)
 		if entry.reusable && cap(entry.packet) > packetReusableBufferLimit {
-			if cache := s.largeBuffers.Load(); cache != nil {
-				cache.release(entry.packet)
-			}
+			s.largeBuffers.Load().release(entry.packet)
 			entry.reusable = false
 		}
 		s.loopback.release(entry)
@@ -3782,9 +3781,7 @@ func (s *Stack) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 			sizes[index] = copy(buffers[index][offset:], entry.packet)
 		}
 		if entry.reusable && cap(entry.packet) > packetReusableBufferLimit {
-			if cache := s.largeBuffers.Load(); cache != nil {
-				cache.release(entry.packet)
-			}
+			s.largeBuffers.Load().release(entry.packet)
 			entry.reusable = false
 		}
 		s.outbound.release(entry)
@@ -3809,6 +3806,45 @@ func (s *Stack) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 		count++
 	}
 	return count, nil
+}
+
+// Consume dequeues up to maxBatch outbound packets, or BatchSize when maxBatch
+// is not positive or exceeds it, and passes each packet to consume without
+// copying. It waits for the first packet like Read and returns once no packet
+// is immediately available. The packet slice is valid only until consume
+// returns and must not be modified. An error from consume stops the batch after
+// that packet and is returned with the number of packets consumed.
+func (s *Stack) Consume(maxBatch int, consume func(packet []byte) error) (int, error) {
+	if err := s.ready(); err != nil {
+		if errors.Is(err, ErrClosed) {
+			return 0, os.ErrClosed
+		}
+		return 0, err
+	}
+	if maxBatch <= 0 || maxBatch > deviceBatchSize {
+		maxBatch = deviceBatchSize
+	}
+	entry, ok := s.outbound.dequeue(s.closeCh)
+	if !ok {
+		return 0, os.ErrClosed
+	}
+	count := 0
+	for {
+		err := consume(entry.packet)
+		if entry.reusable && cap(entry.packet) > packetReusableBufferLimit {
+			s.largeBuffers.Load().release(entry.packet)
+			entry.reusable = false
+		}
+		s.outbound.release(entry)
+		count++
+		if err != nil || count == maxBatch {
+			return count, err
+		}
+		entry, ok = s.outbound.tryDequeue()
+		if !ok {
+			return count, nil
+		}
+	}
 }
 
 // Write consumes complete inbound IP packets from buffers beginning at offset,

@@ -26,8 +26,14 @@ type TCPForwarderOptions struct {
 	MaxInFlight int
 }
 
-// UDPForwarderOptions reserves UDP interception policy for future extension.
-type UDPForwarderOptions struct{}
+// UDPForwarderOptions configures UDP interception.
+type UDPForwarderOptions struct {
+	// StatelessHandler, when non-nil, replaces the request handler. It receives
+	// every intercepted datagram without allocating a request or taking the
+	// request table lock. payload aliases packet-delivery storage and is valid
+	// only until the callback returns. Replies use UDPForwarder.ReplyFrom.
+	StatelessHandler func(flow ForwarderFlow, payload []byte)
+}
 
 // IPForwarderOptions reserves otherwise unhandled IP protocol interception
 // policy for future extension.
@@ -370,7 +376,8 @@ type TCPForwarderRequest struct {
 type UDPForwarder struct {
 	*forwarderRuntime
 
-	handler UDPForwarderHandler
+	handler          UDPForwarderHandler
+	statelessHandler func(flow ForwarderFlow, payload []byte)
 
 	mu       sync.Mutex
 	requests map[udpFlowKey]*UDPForwarderRequest
@@ -650,14 +657,16 @@ func NewTCPForwarder(stack *Stack, options TCPForwarderOptions, handler TCPForwa
 // datagrams. Only one UDP forwarder may be active per stack. Promiscuous mode
 // is not required for unhandled traffic addressed to LocalAddresses;
 // Config.Promiscuous is required only for nonlocal destination addresses.
-// Installing a forwarder does not start the stack.
+// Installing a forwarder does not start the stack. handler may be nil when
+// options.StatelessHandler is set.
 func NewUDPForwarder(stack *Stack, options UDPForwarderOptions, handler UDPForwarderHandler) (*UDPForwarder, error) {
-	if stack == nil || handler == nil {
+	if stack == nil || handler == nil && options.StatelessHandler == nil {
 		return nil, syscall.EINVAL
 	}
 	forwarder := &UDPForwarder{
 		forwarderRuntime: &forwarderRuntime{stack: stack, done: make(chan struct{})},
 		handler:          handler,
+		statelessHandler: options.StatelessHandler,
 		requests:         make(map[udpFlowKey]*UDPForwarderRequest),
 	}
 	stack.mu.Lock()
@@ -1294,9 +1303,18 @@ func (f *TCPForwarder) handleTimeWaitSegment(segment tcpSegment, key tcpKey) boo
 	return admitted
 }
 
-// handlePacket serializes the first undecided datagram for a four-tuple and
+// handlePacket passes a datagram to StatelessHandler when one is installed, and
+// otherwise serializes the first undecided datagram for a four-tuple and
 // invokes the synchronous handler.
 func (f *UDPForwarder) handlePacket(packet ipPacket, flow ForwarderFlow, options ipPacketOptions) bool {
+	if f.statelessHandler != nil {
+		if f.closed.Load() {
+			return false
+		}
+		f.requestCount.Add(1)
+		f.statelessHandler(flow, packet.payload[udpHeaderSize:])
+		return true
+	}
 	key := udpFlowKey{local: flow.Destination, remote: flow.Source}
 	f.mu.Lock()
 	if f.closed.Load() {
@@ -1316,6 +1334,30 @@ func (f *UDPForwarder) handlePacket(packet ipPacket, flow ForwarderFlow, options
 	defer request.finishHandler()
 	f.handler(request)
 	return true
+}
+
+// ReplyFrom sends one datagram to flow.Source using source as its IP address
+// and UDP port, for a flow delivered to StatelessHandler. Source follows the
+// rules of UDPForwarderRequest.ReplyFrom. Each call revalidates the forwarder
+// and the intercepted destination and makes one immediate best-effort output
+// attempt. It may be called concurrently and after the handler returns.
+func (f *UDPForwarder) ReplyFrom(flow ForwarderFlow, payload []byte, source netip.AddrPort) (int, error) {
+	if err := f.validateDestination(flow.Destination.Addr()); err != nil {
+		f.replyErrors.Add(1)
+		return 0, err
+	}
+	validated, err := validateUDPForwarderReply(flow, payload, source)
+	if err != nil {
+		f.replyErrors.Add(1)
+		return 0, err
+	}
+	n, err := f.replyUDPFlow(flow, payload, validated)
+	if err != nil {
+		f.replyErrors.Add(1)
+		return n, err
+	}
+	f.replies.Add(1)
+	return n, nil
 }
 
 // handlePacket invokes the synchronous handler for one validated upper-layer

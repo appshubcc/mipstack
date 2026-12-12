@@ -53,8 +53,12 @@ func testPacketQueueTicketAt(epoch, value time.Time) packetQueueTicket {
 
 func testTCPReadBufferBytes(buffer *tcpReadBuffer) []byte {
 	payload := make([]byte, 0, buffer.size)
-	for index := buffer.head; index < len(buffer.chunks); index++ {
-		payload = append(payload, buffer.chunks[index]...)
+	for index := int(buffer.head); index < len(buffer.chunks); index++ {
+		chunk := buffer.chunks[index]
+		if index == int(buffer.head) {
+			chunk = chunk[buffer.headOffset:]
+		}
+		payload = append(payload, chunk...)
 	}
 	return payload
 }

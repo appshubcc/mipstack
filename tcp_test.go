@@ -11727,15 +11727,6 @@ func TestTCPSendBufferChunkOwnership(t *testing.T) {
 	if total != 512 || !bytes.Equal(remaining, payload[tcpSendChunkMaximum:]) {
 		t.Fatalf("acknowledged send buffer = %d/%d bytes, equal %t", len(remaining), total, bytes.Equal(remaining, payload[tcpSendChunkMaximum:]))
 	}
-
-	var reusable tcpSendBuffer
-	reusable.append([]byte("first"))
-	firstStorage := &reusable.chunks[0].storage[0]
-	reusable.acknowledge(len("first"))
-	reusable.append([]byte("second"))
-	if &reusable.chunks[0].storage[0] != firstStorage {
-		t.Fatal("acknowledged storage was not reused")
-	}
 }
 
 func TestTCPSendBufferAdaptiveChunkRetention(t *testing.T) {
@@ -11757,9 +11748,14 @@ func TestTCPSendBufferAdaptiveChunkRetention(t *testing.T) {
 		t.Fatalf("one-shot moderate chunk retained: spare=%d state=%d", cap(moderate.spare), moderate.reusableState)
 	}
 	moderate.append(payload)
+	moderate.append([]byte{1})
 	moderate.acknowledge(len(payload))
 	if cap(moderate.spare) != len(payload) || moderate.reusableState != tcpSendReusableConfirmed {
-		t.Fatalf("repeated moderate chunk not retained: spare=%d state=%d", cap(moderate.spare), moderate.reusableState)
+		t.Fatalf("repeated moderate chunk not retained while active: spare=%d state=%d", cap(moderate.spare), moderate.reusableState)
+	}
+	moderate.acknowledge(1)
+	if moderate.spare != nil {
+		t.Fatalf("drained send buffer retained spare: %d", cap(moderate.spare))
 	}
 
 	var live tcpSendBuffer
