@@ -4199,6 +4199,8 @@ type TCPConn struct {
 
 	inbound        tcpSegmentQueue
 	actorWakeFlags atomic.Uint32
+	parked         atomic.Pointer[tcpParkedActor]
+	readReady      atomic.Pointer[func()]
 	abortCh        chan struct{}
 	done           chan struct{}
 	// lingerDone remains nil unless a positive-linger Close must block.
@@ -5746,6 +5748,9 @@ func (c *TCPConn) discardNetworkErrors() {
 // enqueueInbound hands one validated segment to the byte-bounded actor queue.
 func (c *TCPConn) enqueueInbound(segment tcpSegment) bool {
 	if c.inbound.enqueue(segment) {
+		if c.parked.Load() != nil {
+			c.unpark()
+		}
 		return true
 	}
 	c.inboundQueueDrops.Add(1)
@@ -5756,6 +5761,9 @@ func (c *TCPConn) enqueueInbound(segment tcpSegment) bool {
 // avoiding allocation when its byte-bounded queue is already full.
 func (c *TCPConn) enqueueInboundCopy(segment tcpSegment, payload []byte) bool {
 	if c.inbound.enqueueCopy(segment, payload) {
+		if c.parked.Load() != nil {
+			c.unpark()
+		}
 		return true
 	}
 	c.inboundQueueDrops.Add(1)
@@ -5775,6 +5783,9 @@ func (c *TCPConn) updateActorWake(clear, set uint32) {
 	for {
 		previous := c.actorWakeFlags.Load()
 		if c.actorWakeFlags.CompareAndSwap(previous, previous&^clear|set) {
+			if c.parked.Load() != nil {
+				c.unpark()
+			}
 			if previous != 0 {
 				return
 			}
@@ -6155,13 +6166,18 @@ func (c *TCPConn) CloseRead() error {
 		c.mu.Unlock()
 		return c.operationError("close", err)
 	}
+	closedNow := false
 	if !c.readClosed {
 		c.readClosed = true
 		c.readBuffer.reset()
 		c.readErr = net.ErrClosed
 		c.notifyReadLocked()
+		closedNow = true
 	}
 	c.mu.Unlock()
+	if closedNow {
+		c.fireReadReady()
+	}
 	c.wakeActor(tcpActorWakeWindow)
 	return nil
 }
@@ -6201,6 +6217,7 @@ func (c *TCPConn) Close() error {
 	c.notifySendChangedLocked()
 	c.notifyReadLocked()
 	c.mu.Unlock()
+	c.fireReadReady()
 	if abortive {
 		c.abort(net.ErrClosed)
 		return nil
@@ -6721,6 +6738,9 @@ func (c *TCPConn) abortWithReset(err error, reset bool) {
 		close(c.abortCh)
 	}
 	c.abortMu.Unlock()
+	if c.parked.Load() != nil {
+		c.unpark()
+	}
 }
 
 // abortedError returns the cause stored before abortCh was closed.
@@ -6908,6 +6928,9 @@ func (c *TCPConn) appendReadBuffer(payload []byte, owner []byte, outOfOrderBytes
 		c.notifyReadLocked()
 	}
 	c.mu.Unlock()
+	if len(payload) != 0 {
+		c.fireReadReady()
+	}
 	return len(payload)
 }
 
@@ -6971,11 +6994,16 @@ func (c *TCPConn) receiveWindow(outOfOrderBytes int, scaled bool) uint16 {
 // setReadEOF publishes an orderly peer FIN after buffered data.
 func (c *TCPConn) setReadEOF() {
 	c.mu.Lock()
+	notified := false
 	if c.readErr == nil {
 		c.readErr = io.EOF
 		c.notifyReadLocked()
+		notified = true
 	}
 	c.mu.Unlock()
+	if notified {
+		c.fireReadReady()
+	}
 }
 
 // finish publishes the actor terminal state, releases actor-owned buffers,
@@ -7019,6 +7047,7 @@ func (c *TCPConn) finish(err error) {
 	c.notifyReadLocked()
 	c.notifySendChangedLocked()
 	c.mu.Unlock()
+	c.fireReadReady()
 	// Close the actor queue before publishing its terminal snapshot. The
 	// connection remains visible in Stack.tcp until run's deferred removal, so
 	// a concurrent packet lookup can otherwise enqueue work after the sole
@@ -7048,8 +7077,8 @@ func (c *TCPConn) finish(err error) {
 // connected is written exactly once after active-open completion and is not
 // retained by TCPConn after DialTCP has observed that result.
 func (c *TCPConn) run(initialSequence uint32, connected chan<- error) {
-	defer c.stack.removeTCP(c)
-	defer close(c.done)
+	parked := false
+	defer func() { c.leave(parked) }()
 	protocolTimer := newOwnedTimer()
 	defer protocolTimer.close()
 	var initialReceive tcpInitialReceive
@@ -7060,8 +7089,7 @@ func (c *TCPConn) run(initialSequence uint32, connected chan<- error) {
 		return
 	}
 	connected <- nil
-	err = c.established(initialSequence+1, protocolTimer, initialReceive)
-	c.finish(err)
+	parked = c.finishUnlessParked(c.established(initialSequence+1, protocolTimer, initialReceive))
 }
 
 // runPassive owns one server-side connection from SYN-ACK through
@@ -7073,8 +7101,8 @@ func (c *TCPConn) runPassive(listener *TCPListener, syn tcpSegment, initialSeque
 			listener.removePending(c)
 		}
 	}()
-	defer c.stack.removeTCP(c)
-	defer close(c.done)
+	parked := false
+	defer func() { c.leave(parked) }()
 	protocolTimer := newOwnedTimer()
 	defer protocolTimer.close()
 	if err := c.passiveHandshake(syn, initialSequence, protocolTimer, tcpHandshakeTimestampRange{}); err != nil {
@@ -7091,15 +7119,14 @@ func (c *TCPConn) runPassive(listener *TCPListener, syn tcpSegment, initialSeque
 		return
 	}
 	queued = true
-	err := c.established(initialSequence+1, protocolTimer, tcpInitialReceive{payload: syn.payload, fin: syn.flags&TCPFlagFIN != 0})
-	c.finish(err)
+	parked = c.finishUnlessParked(c.established(initialSequence+1, protocolTimer, tcpInitialReceive{payload: syn.payload, fin: syn.flags&TCPFlagFIN != 0}))
 }
 
 // runForwardedPassive completes a handler-approved passive open without an
 // ordinary listener accept queue, then owns the established connection.
 func (c *TCPConn) runForwardedPassive(syn tcpSegment, initialSequence uint32, result chan<- error) {
-	defer c.stack.removeTCP(c)
-	defer close(c.done)
+	parked := false
+	defer func() { c.leave(parked) }()
 	protocolTimer := newOwnedTimer()
 	defer protocolTimer.close()
 	if err := c.passiveHandshake(syn, initialSequence, protocolTimer, tcpHandshakeTimestampRange{}); err != nil {
@@ -7108,8 +7135,7 @@ func (c *TCPConn) runForwardedPassive(syn tcpSegment, initialSequence uint32, re
 		return
 	}
 	result <- nil
-	err := c.established(initialSequence+1, protocolTimer, tcpInitialReceive{payload: syn.payload, fin: syn.flags&TCPFlagFIN != 0})
-	c.finish(err)
+	parked = c.finishUnlessParked(c.established(initialSequence+1, protocolTimer, tcpInitialReceive{payload: syn.payload, fin: syn.flags&TCPFlagFIN != 0}))
 }
 
 // passiveHandshake replies to one valid SYN and waits for the final ACK with
@@ -8301,8 +8327,17 @@ func (state *tcpEstablishedState) processAcknowledgment(segment *tcpSegment, rec
 // machine. Its handshake-derived arguments belong exclusively to the
 // connection actor after entry.
 func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialReceive tcpInitialReceive) error {
-	state := newTCPEstablishedState(c, sendNext)
-	defer state.finish()
+	return c.establishedState(newTCPEstablishedState(c, sendNext), actorTimer, initialReceive, false)
+}
+
+// establishedState runs the established state machine for a new or resumed
+// actor and returns errTCPActorParked after parking an idle connection.
+func (c *TCPConn) establishedState(state *tcpEstablishedState, actorTimer *ownedTimer, initialReceive tcpInitialReceive, isResume bool) (retErr error) {
+	defer func() {
+		if retErr != errTCPActorParked {
+			state.finish()
+		}
+	}()
 	// A send timer's departure wait is actor-local and identifies one exact
 	// queue generation. ACK, recovery, and route events can invalidate a loss
 	// target or the final unanswered persist probe without blocking the actor.
@@ -9135,50 +9170,54 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 		outputWindow.release()
 		return err
 	}
-	if len(initialReceive.payload) != 0 || initialReceive.fin {
-		payload := initialReceive.payload
-		fin := initialReceive.fin
-		previousReceiveNext := state.receiveNext
-		_, closed := c.receiveTCPData(state.receiveNext, payload, fin, state.receiveWindowState.size(state.receiveNext), state.receiveWindowState.quantumReserve, &state.receiveNext, &state.outOfOrder, &state.outOfOrderBytes)
-		advanced := state.receiveNext - previousReceiveNext
-		if closed && advanced != 0 {
-			advanced--
-		}
-		state.bytesReceived += uint64(advanced)
-		if closed {
-			state.remoteFINReceived = true
-			c.setReadEOF()
-		}
-		receivedAt := time.Now()
-		if len(payload) != 0 {
-			state.observeReceivedData(receivedAt)
-		}
-		if state.scheduleACK(true, len(payload) != 0, receivedAt) {
-			if err := flushACK(tcpOutputReservation{}); err != nil {
-				return err
+	if !isResume {
+		if len(initialReceive.payload) != 0 || initialReceive.fin {
+			payload := initialReceive.payload
+			fin := initialReceive.fin
+			previousReceiveNext := state.receiveNext
+			_, closed := c.receiveTCPData(state.receiveNext, payload, fin, state.receiveWindowState.size(state.receiveNext), state.receiveWindowState.quantumReserve, &state.receiveNext, &state.outOfOrder, &state.outOfOrderBytes)
+			advanced := state.receiveNext - previousReceiveNext
+			if closed && advanced != 0 {
+				advanced--
 			}
-		}
-	}
-	// An active opener may have advertised a zero final-ACK window when its
-	// configured receive capacity is smaller than one negotiated scale quantum.
-	// RFC 7323 permits that wire quantization, but leaving the connection there
-	// would make a peer's persist probes the only source of progress. Recompute
-	// the first rounded non-zero window once ESTABLISHED owns the state; the
-	// existing ACK/output retry path handles a temporarily full device queue.
-	if !state.ackPending {
-		window, _, _ := state.nextAdvertisedReceiveWindow()
-		if window > state.lastAdvertisedWindow {
-			if state.scheduleACK(true, false, time.Now()) {
+			state.bytesReceived += uint64(advanced)
+			if closed {
+				state.remoteFINReceived = true
+				c.setReadEOF()
+			}
+			receivedAt := time.Now()
+			if len(payload) != 0 {
+				state.observeReceivedData(receivedAt)
+			}
+			if state.scheduleACK(true, len(payload) != 0, receivedAt) {
 				if err := flushACK(tcpOutputReservation{}); err != nil {
 					return err
 				}
 			}
 		}
+		// An active opener may have advertised a zero final-ACK window when its
+		// configured receive capacity is smaller than one negotiated scale quantum.
+		// RFC 7323 permits that wire quantization, but leaving the connection there
+		// would make a peer's persist probes the only source of progress. Recompute
+		// the first rounded non-zero window once ESTABLISHED owns the state; the
+		// existing ACK/output retry path handles a temporarily full device queue.
+		if !state.ackPending {
+			window, _, _ := state.nextAdvertisedReceiveWindow()
+			if window > state.lastAdvertisedWindow {
+				if state.scheduleACK(true, false, time.Now()) {
+					if err := flushACK(tcpOutputReservation{}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		state.armPathMTUProbe()
+		state.armLiveness(false)
 	}
-	state.armPathMTUProbe()
-	state.armLiveness(false)
 	livenessDirty = false
 	var timerBacklog tcpTimerBacklog
+	idleParkArmed := false
+	var idleParkDeadline time.Time
 	const (
 		actorTimerNone = iota
 		actorTimerRetransmission
@@ -9187,6 +9226,7 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 		actorTimerLiveness
 		actorTimerPathMTU
 		actorTimerPacing
+		actorTimerIdlePark
 	)
 	for {
 		if hostQueueWait != nil {
@@ -9255,7 +9295,7 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 			}
 		}
 		var activeRetransmit, activePersist, activeDelayedACK <-chan time.Time
-		var activeLiveness, activePathMTUProbe, activePacing <-chan time.Time
+		var activeLiveness, activePathMTUProbe, activePacing, activeIdlePark <-chan time.Time
 		inboundNotify := c.inbound.notify
 		var earliestTimer time.Time
 		nextActorTimer := actorTimerNone
@@ -9276,39 +9316,10 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 				nextActorTimer = timer.kind
 			}
 		}
-		if earliestTimer.IsZero() {
-			if state.actorTimerChannel != nil {
-				actorTimer.stop()
-				state.actorTimerChannel = nil
-				state.actorTimerDeadline = time.Time{}
-			}
-		} else if state.actorTimerChannel == nil || !state.actorTimerDeadline.Equal(earliestTimer) {
-			state.actorTimerChannel = actorTimer.reset(time.Until(earliestTimer))
-			state.actorTimerDeadline = earliestTimer
-		}
-		// Only the earliest logical timer receives the physical timer channel.
-		// Equal deadlines follow this fixed protocol-priority order instead of
-		// depending on select's randomized choice.
-		switch nextActorTimer {
-		case actorTimerRetransmission:
-			activeRetransmit = state.actorTimerChannel
-		case actorTimerPersist:
-			activePersist = state.actorTimerChannel
-		case actorTimerDelayedACK:
-			activeDelayedACK = state.actorTimerChannel
-		case actorTimerLiveness:
-			activeLiveness = state.actorTimerChannel
-		case actorTimerPathMTU:
-			activePathMTUProbe = state.actorTimerChannel
-		case actorTimerPacing:
-			activePacing = state.actorTimerChannel
-		}
 		queuedSegments := c.inbound.len()
-		drainBacklog, forceTimer := timerBacklog.order(queuedSegments, earliestTimer, time.Now())
-		if drainBacklog {
-			activeRetransmit, activePersist, activeDelayedACK = nil, nil, nil
-			activeLiveness, activePathMTUProbe, activePacing = nil, nil, nil
-		} else if forceTimer && c.actorWakeFlags.Load() == 0 {
+		now := time.Now()
+		drainBacklog, forceTimer := timerBacklog.order(queuedSegments, earliestTimer, now)
+		if forceTimer && c.actorWakeFlags.Load() == 0 {
 			inboundNotify = nil
 		}
 		outputKind := tcpOrdinaryOutputNone
@@ -9326,8 +9337,70 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 				ordinaryOutputWaiting = false
 			}
 		}
+		effectiveTimer := earliestTimer
+		effectiveKind := nextActorTimer
+		canPark := activeOutput == nil &&
+			hostQueueWait == nil &&
+			!timerOutput && !persistOutput && !keepAliveOutput && !recoveryOutput &&
+			!ordinaryOutputWaiting && !recoveryOutputWaiting &&
+			len(state.outstanding) == 0 &&
+			!state.retransmit && !state.persist && !state.delayedACK && !state.pacing &&
+			!state.ackPending && !state.localFINSent && !state.remoteFINReceived &&
+			!drainBacklog && !forceTimer &&
+			queuedSegments == 0 && c.actorWakeFlags.Load() == 0
+		if canPark && (earliestTimer.IsZero() || earliestTimer.Sub(now) >= 150*time.Millisecond) {
+			if !idleParkArmed {
+				idleParkArmed = true
+				idleParkDeadline = now.Add(tcpIdleParkDelay)
+			}
+			if !now.Before(idleParkDeadline) {
+				if c.tryParkActor(state, actorTimer, earliestTimer) {
+					return errTCPActorParked
+				}
+				idleParkArmed = false
+				continue
+			}
+			effectiveTimer = idleParkDeadline
+			effectiveKind = actorTimerIdlePark
+		} else {
+			idleParkArmed = false
+		}
+		if effectiveTimer.IsZero() {
+			if state.actorTimerChannel != nil {
+				actorTimer.stop()
+				state.actorTimerChannel = nil
+				state.actorTimerDeadline = time.Time{}
+			}
+		} else if state.actorTimerChannel == nil || !state.actorTimerDeadline.Equal(effectiveTimer) {
+			state.actorTimerChannel = actorTimer.reset(time.Until(effectiveTimer))
+			state.actorTimerDeadline = effectiveTimer
+		}
+		// Only the earliest logical timer receives the physical timer channel.
+		// Equal deadlines follow this fixed protocol-priority order instead of
+		// depending on select's randomized choice.
+		if !drainBacklog {
+			switch effectiveKind {
+			case actorTimerRetransmission:
+				activeRetransmit = state.actorTimerChannel
+			case actorTimerPersist:
+				activePersist = state.actorTimerChannel
+			case actorTimerDelayedACK:
+				activeDelayedACK = state.actorTimerChannel
+			case actorTimerLiveness:
+				activeLiveness = state.actorTimerChannel
+			case actorTimerPathMTU:
+				activePathMTUProbe = state.actorTimerChannel
+			case actorTimerPacing:
+				activePacing = state.actorTimerChannel
+			case actorTimerIdlePark:
+				activeIdlePark = state.actorTimerChannel
+			}
+		}
 		select {
+		case <-activeIdlePark:
+			state.consumeActorTimer(actorTimer)
 		case slot := <-activeOutput:
+			idleParkArmed = false
 			reservation := tcpOutputReservation{queue: outputQueue, slot: slot, loopback: outputLoopback}
 			if timerOutput {
 				if err := drainTimerOutput(reservation); err != nil {
@@ -9366,6 +9439,7 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 			// set their own readiness only when another transmission was blocked.
 			ordinaryOutputWaiting = true
 		case <-inboundNotify:
+			idleParkArmed = false
 			wake := c.takeActorWake()
 			ackNow := false
 			if wake&tcpActorWakeSend != 0 {

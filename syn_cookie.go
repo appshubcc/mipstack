@@ -367,8 +367,8 @@ func (c *TCPConn) runPassiveCookie(listener *TCPListener, finalACK tcpSegment, i
 			listener.removePending(c)
 		}
 	}()
-	defer c.stack.removeTCP(c)
-	defer close(c.done)
+	parked := false
+	defer func() { c.leave(parked) }()
 	protocolTimer := newOwnedTimer()
 	defer protocolTimer.close()
 	if len(finalACK.payload) != 0 || finalACK.flags&TCPFlagFIN != 0 {
@@ -380,5 +380,5 @@ func (c *TCPConn) runPassiveCookie(listener *TCPListener, finalACK tcpSegment, i
 		return
 	}
 	queued = true
-	c.finish(c.established(initialSequence+1, protocolTimer, tcpInitialReceive{}))
+	parked = c.finishUnlessParked(c.established(initialSequence+1, protocolTimer, tcpInitialReceive{}))
 }
