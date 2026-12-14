@@ -3507,7 +3507,7 @@ func (s *tcpEstablishedState) recoveryOutputReady() bool {
 		} else if index >= 0 && s.outstanding[index].state.has(sentTCPSegmentSACKRetried) {
 			index = -1
 		}
-		if index >= 0 {
+		if index >= 0 || s.peerSACK && !s.haveRACKLoss && s.timeoutRecoveryTarget() >= 0 {
 			return true
 		}
 	}
@@ -3530,6 +3530,28 @@ func (s *tcpEstablishedState) recoveryOutputReady() bool {
 	}
 	size := s.outstanding[index].end - s.outstanding[index].sequence
 	return s.canRetransmitRecovery(sackRecoveryPipe(s.outstanding, s.peerMSS), size)
+}
+
+// timeoutRecoveryTarget continues conventional RTO recovery when RACK cannot
+// use the ACK of a timeout retransmission, as when it returns sooner than the
+// minimum RTT measured under load. Like Linux tcp_xmit_retransmit_queue, ranges
+// the timeout's age test marked lost stay eligible under RFC 6675's cwnd-Pipe
+// gate; recent transmissions still wait for RACK loss proof.
+func (s *tcpEstablishedState) timeoutRecoveryTarget() int {
+	if s.peerWindow == 0 {
+		return -1
+	}
+	for index := range s.outstanding {
+		segment := &s.outstanding[index]
+		if !segment.state.has(sentTCPSegmentTransmissionLost) || segment.state.has(sentTCPSegmentSACKed|sentTCPSegmentSACKRetried) {
+			continue
+		}
+		if !sackRecoveryCanSend(true, sackRecoveryPipe(s.outstanding, s.peerMSS), segment.end-segment.sequence, s.congestionWindow) {
+			return -1
+		}
+		return index
+	}
+	return -1
 }
 
 // canRetransmitRecovery retains RFC 6675 section 5's single entry
@@ -9120,6 +9142,13 @@ func (c *TCPConn) establishedState(state *tcpEstablishedState, actorTimer *owned
 				index = -1
 			}
 			outputWindow, blocked, err = retransmitRTORecovery(outputWindow, index)
+			for err == nil && !blocked && state.peerSACK && !state.haveRACKLoss {
+				index = state.timeoutRecoveryTarget()
+				if index < 0 {
+					break
+				}
+				outputWindow, blocked, err = retransmitRTORecovery(outputWindow, index)
+			}
 		}
 		if err == nil && !blocked && len(state.outstanding) != 0 {
 			if state.peerSACK && (state.fastRecovery || state.haveRACKLoss) {
