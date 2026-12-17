@@ -1390,6 +1390,42 @@ func (s *fairPacketScheduler) enqueue(entry packetQueueEntry, key outputFlowKey)
 	s.mu.Unlock()
 }
 
+// enqueueBatch links entries of one flow in order under one lock. The key
+// must be the entries' semantic flow key; it is never derived from a packet.
+func (s *fairPacketScheduler) enqueueBatch(entries []packetQueueEntry, key outputFlowKey) {
+	if key == (outputFlowKey{}) {
+		key = outputHashedFlowKey(outputPacketFlowHash(s.secret, entries[0].packet))
+	}
+	s.mu.Lock()
+	flow := s.lastFlow
+	if flow == nil || flow.key != key || flow.state == outputFlowUnused {
+		flow = s.flows[key]
+	}
+	if flow == nil {
+		flow = s.acquireFlow(key)
+	} else if flow.state == outputFlowDetached {
+		s.reactivateFlow(flow)
+	}
+	s.lastFlow = flow
+	wasEmpty := s.queued == 0
+	for _, entry := range entries {
+		node := &s.nodes[entry.slot]
+		node.entry, node.next = entry, -1
+		if flow.tail < 0 {
+			flow.head = int(entry.slot)
+		} else {
+			s.nodes[flow.tail].next = int(entry.slot)
+		}
+		flow.tail = int(entry.slot)
+		flow.backlogBytes += len(entry.packet)
+	}
+	s.queued += len(entries)
+	if wasEmpty {
+		s.signal()
+	}
+	s.mu.Unlock()
+}
+
 // detachFlow retains empty flow credit for bounded idle reuse.
 func (s *fairPacketScheduler) detachFlow(flow *outputFlow) {
 	flow.state = outputFlowDetached
@@ -2223,15 +2259,45 @@ func (q *packetQueue) enqueueReservedPacketForFlow(slot uint16, packet []byte, r
 	return published
 }
 
-// publishReserved marks and publishes one already-reserved slot. A publisher
-// that raced with close removes any late publication without making Close wait.
-func (q *packetQueue) publishReserved(slot uint16, packet []byte, reusable bool, flow outputFlowKey, checksumValidated bool) (uint64, bool) {
+// markPending advances one reserved slot to a new pending generation.
+func (q *packetQueue) markPending(slot uint16) uint64 {
 	state := q.slots[slot].Load()
 	generation := (state>>packetQueueSlotGenerationShift + 1) & packetQueueTicketGenerationMask
 	if generation == 0 {
 		generation = 1
 	}
 	q.slots[slot].Store(generation<<packetQueueSlotGenerationShift | packetQueueSlotPending)
+	return generation
+}
+
+// publishReservedBatch publishes already-reserved entries of one flow in
+// order, taking the scheduler lock once. It reports whether publication
+// completed before queue closure.
+func (q *packetQueue) publishReservedBatch(entries []packetQueueEntry, flow outputFlowKey) bool {
+	if len(entries) == 0 {
+		return true
+	}
+	for i := range entries {
+		q.markPending(entries[i].slot)
+	}
+	if q.scheduler == nil {
+		for _, entry := range entries {
+			q.packets <- entry
+		}
+	} else {
+		q.scheduler.enqueueBatch(entries, flow)
+	}
+	if q.closed.Load() {
+		q.discard()
+		return false
+	}
+	return true
+}
+
+// publishReserved marks and publishes one already-reserved slot. A publisher
+// that raced with close removes any late publication without making Close wait.
+func (q *packetQueue) publishReserved(slot uint16, packet []byte, reusable bool, flow outputFlowKey, checksumValidated bool) (uint64, bool) {
+	generation := q.markPending(slot)
 	entry := packetQueueEntry{packet: packet, slot: slot, reusable: reusable, checksumValidated: checksumValidated}
 	if q.scheduler == nil {
 		q.packets <- entry
