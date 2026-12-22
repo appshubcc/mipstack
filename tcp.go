@@ -4203,6 +4203,7 @@ type TCPConn struct {
 
 	inbound        tcpSegmentQueue
 	actorWakeFlags atomic.Uint32
+	readReady      atomic.Pointer[func()]
 	abortCh        chan struct{}
 	done           chan struct{}
 	// lingerDone remains nil unless a positive-linger Close must block.
@@ -6159,13 +6160,18 @@ func (c *TCPConn) CloseRead() error {
 		c.mu.Unlock()
 		return c.operationError("close", err)
 	}
+	closedNow := false
 	if !c.readClosed {
 		c.readClosed = true
 		c.readBuffer.reset()
 		c.readErr = net.ErrClosed
 		c.notifyReadLocked()
+		closedNow = true
 	}
 	c.mu.Unlock()
+	if closedNow {
+		c.fireReadReady()
+	}
 	c.wakeActor(tcpActorWakeWindow)
 	return nil
 }
@@ -6205,6 +6211,7 @@ func (c *TCPConn) Close() error {
 	c.notifySendChangedLocked()
 	c.notifyReadLocked()
 	c.mu.Unlock()
+	c.fireReadReady()
 	if abortive {
 		c.abort(net.ErrClosed)
 		return nil
@@ -6912,6 +6919,9 @@ func (c *TCPConn) appendReadBuffer(payload []byte, owner []byte, outOfOrderBytes
 		c.notifyReadLocked()
 	}
 	c.mu.Unlock()
+	if len(payload) != 0 {
+		c.fireReadReady()
+	}
 	return len(payload)
 }
 
@@ -6975,11 +6985,16 @@ func (c *TCPConn) receiveWindow(outOfOrderBytes int, scaled bool) uint16 {
 // setReadEOF publishes an orderly peer FIN after buffered data.
 func (c *TCPConn) setReadEOF() {
 	c.mu.Lock()
+	notified := false
 	if c.readErr == nil {
 		c.readErr = io.EOF
 		c.notifyReadLocked()
+		notified = true
 	}
 	c.mu.Unlock()
+	if notified {
+		c.fireReadReady()
+	}
 }
 
 // finish publishes the actor terminal state, releases actor-owned buffers,
@@ -7023,6 +7038,7 @@ func (c *TCPConn) finish(err error) {
 	c.notifyReadLocked()
 	c.notifySendChangedLocked()
 	c.mu.Unlock()
+	c.fireReadReady()
 	// Close the actor queue before publishing its terminal snapshot. The
 	// connection remains visible in Stack.tcp until run's deferred removal, so
 	// a concurrent packet lookup can otherwise enqueue work after the sole
