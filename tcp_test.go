@@ -16795,6 +16795,61 @@ func TestTCPDelayedACK(t *testing.T) {
 	}
 }
 
+// TestTCPReceiveBatchACK verifies that one receive batch acknowledges in-order
+// data once and still emits a separate duplicate ACK for each gap.
+func TestTCPReceiveBatchACK(t *testing.T) {
+	const size = 1000
+	for _, test := range []struct {
+		name     string
+		offsets  []uint32
+		finalFIN bool
+		want     []uint32
+	}{
+		{"in order", []uint32{0, 1, 2, 3, 4, 5, 6, 7}, false, []uint32{8}},
+		{"data after gap", []uint32{0, 1, 3}, false, []uint32{2, 2}},
+		{"FIN after gap", []uint32{0, 1, 3}, true, []uint32{2, 2}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			link, stack, connection := newManuallyPumpedTCPConnection(t)
+			defer connection.Close()
+			if err := connection.SetQuickACK(false); err != nil {
+				t.Fatal(err)
+			}
+			_ = connection.Info()
+			link.mu.Lock()
+			peer := link.tcp[connection.key.local.Port()]
+			sequence, acknowledgement := peer.serverNext, peer.clientNext
+			link.mu.Unlock()
+
+			// Holding the queue lock delivers every segment in one actor batch.
+			connection.inbound.mu.Lock()
+			for index, offset := range test.offsets {
+				segment := tcpSegment{
+					sequence: sequence + offset*size, acknowledgement: acknowledgement, flags: TCPFlagACK, window: 65535,
+					payload: make([]byte, size), receivedAt: monotonicStampAt(stack.timestampEpoch, time.Now()),
+				}
+				if test.finalFIN && index == len(test.offsets)-1 {
+					segment.flags |= TCPFlagFIN
+					segment.payload = nil
+				}
+				connection.inbound.enqueueLocked(segment, int64(tcpInboundSegmentMetadata+len(segment.payload)))
+			}
+			connection.inbound.mu.Unlock()
+
+			for index, want := range test.want {
+				packet := readOutboundPacket(t, stack)
+				if got := binary.BigEndian.Uint32(packet[28:32]) - sequence; got != want*size {
+					t.Fatalf("ACK %d advanced %d bytes, want %d", index, got, want*size)
+				}
+			}
+			_ = connection.Info()
+			if queued := stack.outbound.len(); queued != 0 {
+				t.Fatalf("batch sent %d extra packets", queued)
+			}
+		})
+	}
+}
+
 func TestTCPCompressedSACKScheduling(t *testing.T) {
 	state := tcpEstablishedState{}
 	state.rtt.srtt = 900 * time.Microsecond

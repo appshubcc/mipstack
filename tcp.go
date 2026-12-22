@@ -126,6 +126,8 @@ const (
 	// four, while 16 and 32 showed no repeatable gain. It also returns to the
 	// selector well before one maximum device batch can be consumed by one flow.
 	tcpActorReceiveBatch = 8
+	// tcpBatchACKMaximumBytes bounds stretch ACKs within one receive batch.
+	tcpBatchACKMaximumBytes = 64 << 10
 	// tcpMaximumOutOfOrder bounds retained receive-range metadata. The limit
 	// accommodates a full default window split near IPv6's minimum MTU while
 	// still bounding adversarial sparse one-byte ranges.
@@ -9521,6 +9523,10 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 			}
 			batchLength := timerBacklog.receiveBatchLength(queuedSegments, forceTimer)
 			var handledAt time.Time
+			// batchACK defers in-order every-second-segment ACKs to the end of
+			// this receive batch, like Linux acknowledging one GRO aggregate.
+			// Irregular, FIN, quick and SACK ACKs remain immediate.
+			batchACK := false
 			for batchIndex := 0; batchIndex < batchLength; batchIndex++ {
 				segment, ok := c.inbound.dequeue()
 				if !ok {
@@ -9663,6 +9669,12 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 
 				fin := segment.flags&TCPFlagFIN != 0
 				if len(segment.payload) != 0 || fin {
+					if batchACK && segment.sequence != state.receiveNext {
+						if err := flushACK(tcpOutputReservation{}); err != nil {
+							return err
+						}
+						batchACK = false
+					}
 					previousReceiveNext := state.receiveNext
 					newPayloadData := len(segment.payload) != 0 && tcpSequenceGreater(segment.sequence+uint32(len(segment.payload)), previousReceiveNext)
 					receivedData := false
@@ -9715,15 +9727,22 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 						state.enterQuickACK(2)
 					}
 					ackNow := false
+					deferrable := false
 					if compressSACK {
 						ackNow = state.scheduleSACKACK(receivedAt)
 					} else {
+						deferrable = newPayloadData && !fin && !irregularData && (state.quickACKBudget == 0 || state.ackPingPong)
 						ackNow = state.scheduleACK(fin || irregularData, newPayloadData, receivedAt)
+					}
+					if ackNow && deferrable && batchIndex+1 < batchLength && state.receiveNext-state.lastACKSent < tcpBatchACKMaximumBytes {
+						batchACK = true
+						ackNow = false
 					}
 					if ackNow {
 						if err := flushACK(tcpOutputReservation{}); err != nil {
 							return err
 						}
+						batchACK = false
 					}
 				}
 				if state.localFINAcked && state.remoteFINReceived {
@@ -9746,6 +9765,11 @@ func (c *TCPConn) established(sendNext uint32, actorTimer *ownedTimer, initialRe
 					state.finWaitArmed = true
 				}
 				if err := fillWindow(retransmissionUpdate, tcpOutputReservation{}); err != nil {
+					return err
+				}
+			}
+			if batchACK {
+				if err := flushACK(tcpOutputReservation{}); err != nil {
 					return err
 				}
 			}
